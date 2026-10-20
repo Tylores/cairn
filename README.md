@@ -62,27 +62,14 @@ Raw stones in `quarry/<ULID>.md` follow the **3-Sentence Grain** (50–120 words
 
 ---
 
-## 4. Deterministic Retrieval & Epistemic Weathering Engine
+## 4. Deterministic FTS5 Retrieval Engine
 
-### 4.1 Three-Tier Exponential Weathering
-Every raw retrieval score $S_{\text{raw}}$ is multiplied by a tier authority weight and exponential age decay:
+Cairn uses SQLite FTS5 strictly as a flat, deterministic candidate filter without artificial age decay or raw-vs-monolith weight multipliers:
 
-$$S_{\text{weathered}} = S_{\text{raw}} \cdot w_{\text{tier}} \cdot e^{-\lambda \cdot \text{months\_old}}$$
-
-| Epistemic Tier | Condition | Authority ($w_{\text{tier}}$) | Decay ($\lambda$) | Half-Life |
-| :--- | :--- | :---: | :---: | :---: |
-| **Carved Monolith** | `IsMonolith == true` | `1.20` | `0.00` | Immortal ($\infty$) |
-| **Anchored Stone** | `HasCitation` or `HasTrail` | `1.00` | `0.03` | ~23 months |
-| **Unanchored Raw Stone** | Neither cited nor linked | `1.00` | `0.20` | ~3.5 months |
-
-### 4.2 Four-Stage Horizon Pipeline + MMR Diversity
-1. **Category 1 — `Trail Neighbor`:** 1-hop neighbors of active `anchorIDs` in `trails.tsv` ($S_{\text{raw}} = 1.10$).
-2. **Category 2 — `Direct Match` / `Monolith`:** FTS5 BM25 query over sanitized tokens ($\ge 2$ chars) joined with `OR`, scored as $S_{\text{raw}} = \frac{60.0}{60 + \text{rank} + 1}$. The top 3 FTS hits also expand their 1-hop `Trail Neighbors` at $S_{\text{raw}} = 0.85$.
-3. **Category 3 — `Stepping Stone` (`BridgeScore`):** When $\ge 2$ anchors are active, computes token Jaccard similarities $\text{sim}_A, \text{sim}_B \in [0.06, 0.75]$ against the first and last anchors:
-   $$\text{BridgeScore}(c, A, B) = \frac{2 \cdot \text{sim}_A \cdot \text{sim}_B}{\text{sim}_A + \text{sim}_B} - 0.25 \cdot |\text{sim}_A - \text{sim}_B|$$
-   Weathered with $S_{\text{raw}} = 2.5 \cdot \text{BridgeScore}$.
-4. **Category 4 — `Deep Quarry` / `Monolith` Fallback:** Backfills remaining slots with $S_{\text{raw}} = 0.40$ weathered by age.
-5. **MMR Re-ranking (`selectMMR`):** Greedily selects diverse hits with $\lambda = 0.65$ using token Jaccard similarity.
+1. **Token Sanitization (`SanitizeFTSQuery`):** Extracts lowercased alphanumeric tokens ($\ge 2$ characters, excluding common stopwords) and formats them as prefix queries (`"tok"*`) joined with `OR`.
+2. **Lexical Relevance (`SearchFTS`):** When an active query or Cairn Goal is present, queries `notes_fts` ordered by native SQLite `bm25(notes_fts) ASC, created_at DESC, id ASC`.
+3. **Recency Fallback (`ListNotes`):** When the query filter is empty, returns indexed notes ordered strictly by recency (`created_at DESC, id ASC`).
+4. **Cairn Stack Exclusion:** Any stone already stacked in the active Cairn session is excluded from the candidate list so the discovery pane only surfaces unstacked notes.
 
 ---
 

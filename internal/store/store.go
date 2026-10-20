@@ -88,9 +88,10 @@ type Note struct {
 	Body        string `json:"body"`
 	CreatedAt   int64  `json:"created_at"`
 	UpdatedAt   int64  `json:"updated_at"`
-	ContentHash string `json:"content_hash"`
-	HasTrail    bool   `json:"has_trail"`
-	HasCitation bool   `json:"has_citation"`
+	ContentHash string  `json:"content_hash"`
+	HasTrail    bool    `json:"has_trail"`
+	HasCitation bool    `json:"has_citation"`
+	BM25        float64 `json:"-"`
 }
 
 // SessionItem represents an ordered entry in the Cairn working stack.
@@ -109,6 +110,47 @@ type Session struct {
 	ChiselText string        `json:"chisel_text"`
 	UpdatedAt  int64         `json:"updated_at"`
 	Items      []SessionItem `json:"items"`
+}
+
+// StackedIDs returns the ordered NoteIDs of all stones currently stacked in the session.
+func (s *Session) StackedIDs() []string {
+	if s == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(s.Items))
+	for _, it := range s.Items {
+		if it.ItemType == "stone" && strings.TrimSpace(it.NoteID) != "" {
+			ids = append(ids, strings.TrimSpace(it.NoteID))
+		}
+	}
+	return ids
+}
+
+// BuildQueryText constructs the retrieval query string. When liveChisel is non-empty,
+// it uses liveChisel so active filtering is never diluted by stacked stone bodies.
+// When liveChisel is empty, it falls back to the session's persisted ChiselText plus
+// the bodies of all stacked stones.
+func (s *Session) BuildQueryText(liveChisel string, extraBodies ...string) string {
+	var parts []string
+	trimmedLive := strings.TrimSpace(liveChisel)
+	if trimmedLive != "" {
+		parts = append(parts, trimmedLive)
+	} else if s != nil {
+		if strings.TrimSpace(s.ChiselText) != "" {
+			parts = append(parts, strings.TrimSpace(s.ChiselText))
+		}
+		for _, it := range s.Items {
+			if it.ItemType == "stone" && strings.TrimSpace(it.Body) != "" {
+				parts = append(parts, strings.TrimSpace(it.Body))
+			}
+		}
+	}
+	for _, b := range extraBodies {
+		if tb := strings.TrimSpace(b); tb != "" {
+			parts = append(parts, tb)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 // Store manages the filesystem repository and derived SQLite index.
@@ -363,6 +405,114 @@ func (s *Store) removeFromTrailsTSV(id string) error {
 	return os.WriteFile(trailsPath, []byte(out), 0o644)
 }
 
+var nonSlugRegex = regexp.MustCompile(`[^a-z0-9]+`)
+
+// SanitizeSlug converts an arbitrary title or slug string into a clean kebab-case filename slug.
+func SanitizeSlug(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	lower = strings.TrimPrefix(lower, "monolith:")
+	lower = strings.TrimSuffix(lower, ".md")
+	slug := nonSlugRegex.ReplaceAllString(lower, "-")
+	slug = strings.Trim(slug, "-")
+	if len(slug) > 64 {
+		slug = strings.Trim(slug[:64], "-")
+	}
+	return slug
+}
+
+// CarveMonolith writes monoliths/<slug>.md, moves consumed raw quarry stones to quarry/.trash/,
+// rewires any trails.tsv references from the consumed stones to monolith:<slug>, and syncs the index.
+func (s *Store) CarveMonolith(slug string, content string, consumedStoneIDs []string) (string, error) {
+	cleanSlug := SanitizeSlug(slug)
+	if cleanSlug == "" {
+		return "", errors.New("monolith slug cannot be empty")
+	}
+	trimmedContent := strings.TrimSpace(content)
+	if trimmedContent == "" {
+		return "", errors.New("monolith content cannot be empty")
+	}
+
+	monoDir := filepath.Join(s.RootDir, "monoliths")
+	if err := os.MkdirAll(monoDir, 0o755); err != nil {
+		return "", fmt.Errorf("ensure monoliths directory: %w", err)
+	}
+	monoPath := filepath.Join(monoDir, cleanSlug+".md")
+	if err := os.WriteFile(monoPath, []byte(trimmedContent+"\n"), 0o644); err != nil {
+		return "", fmt.Errorf("write monolith %s: %w", monoPath, err)
+	}
+
+	monolithID := "monolith:" + cleanSlug
+	consumedRaw := make(map[string]bool, len(consumedStoneIDs))
+	trashDir := filepath.Join(s.RootDir, "quarry", ".trash")
+	_ = os.MkdirAll(trashDir, 0o755)
+
+	for _, id := range consumedStoneIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || strings.HasPrefix(id, "monolith:") {
+			continue
+		}
+		consumedRaw[id] = true
+		srcPath := filepath.Join(s.RootDir, "quarry", id+".md")
+		dstPath := filepath.Join(trashDir, id+".md")
+		_ = os.Rename(srcPath, dstPath)
+	}
+
+	if len(consumedRaw) > 0 {
+		_ = s.rewireTrailsTSV(consumedRaw, monolithID)
+	}
+
+	if _, err := s.SyncIndex(false); err != nil {
+		return monolithID, fmt.Errorf("sync index after carve: %w", err)
+	}
+	return monolithID, nil
+}
+
+func (s *Store) rewireTrailsTSV(consumed map[string]bool, monolithID string) error {
+	trailsPath := filepath.Join(s.RootDir, "trails.tsv")
+	raw, err := os.ReadFile(trailsPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+
+	seenEdge := make(map[string]bool)
+	var kept []string
+	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		src, dst := fields[0], fields[1]
+		if consumed[src] {
+			src = monolithID
+		}
+		if consumed[dst] {
+			dst = monolithID
+		}
+		if src == dst {
+			continue
+		}
+		edgeKey := src + "\t" + dst
+		if !seenEdge[edgeKey] {
+			seenEdge[edgeKey] = true
+			kept = append(kept, edgeKey)
+		}
+	}
+
+	out := ""
+	if len(kept) > 0 {
+		out = strings.Join(kept, "\n") + "\n"
+	}
+	return os.WriteFile(trailsPath, []byte(out), 0o644)
+}
+
 // SyncIndex synchronizes quarry/*.md, monoliths/*.md, and trails.tsv with quarry.db.
 // It returns the total count of indexed Markdown files on disk.
 func (s *Store) SyncIndex(rebuild bool) (int, error) {
@@ -574,13 +724,13 @@ func (s *Store) GetNote(id string) (Note, bool, error) {
 	return n, true, nil
 }
 
-// ListNotes returns all indexed notes with HasTrail and HasCitation populated.
+// ListNotes returns all indexed notes ordered by recency (created_at DESC, id ASC) with HasTrail and HasCitation populated.
 func (s *Store) ListNotes() ([]Note, error) {
 	rows, err := s.DB.Query(`
 		SELECT n.id, n.path, n.is_monolith, n.body, n.created_at, n.updated_at, n.content_hash,
 		       (SELECT COUNT(1) FROM trails t WHERE t.source_id = n.id OR t.target_id = n.id)
 		FROM notes n
-		ORDER BY n.is_monolith DESC, n.created_at DESC, n.id ASC
+		ORDER BY n.created_at DESC, n.id ASC
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("list notes: %w", err)
@@ -638,7 +788,8 @@ func (s *Store) GetTrailNeighbors(anchorIDs []string) ([]string, error) {
 	return out, nil
 }
 
-// SearchFTS runs an FTS5 BM25 query against notes_fts and returns matching notes in BM25 rank order.
+// SearchFTS runs an FTS5 BM25 query against notes_fts and returns matching notes in BM25 rank order,
+// tie-broken deterministically by recency (created_at DESC, id ASC).
 func (s *Store) SearchFTS(ftsExpr string, limit int) ([]Note, error) {
 	if strings.TrimSpace(ftsExpr) == "" {
 		return nil, nil
@@ -648,11 +799,12 @@ func (s *Store) SearchFTS(ftsExpr string, limit int) ([]Note, error) {
 	}
 	rows, err := s.DB.Query(`
 		SELECT n.id, n.path, n.is_monolith, n.body, n.created_at, n.updated_at, n.content_hash,
-		       (SELECT COUNT(1) FROM trails t WHERE t.source_id = n.id OR t.target_id = n.id)
+		       (SELECT COUNT(1) FROM trails t WHERE t.source_id = n.id OR t.target_id = n.id),
+		       -bm25(notes_fts)
 		FROM notes_fts f
 		JOIN notes n ON n.rowid = f.rowid
 		WHERE notes_fts MATCH ?
-		ORDER BY bm25(notes_fts) ASC
+		ORDER BY bm25(notes_fts) ASC, n.created_at DESC, n.id ASC
 		LIMIT ?
 	`, ftsExpr, limit)
 	if err != nil {
@@ -664,7 +816,7 @@ func (s *Store) SearchFTS(ftsExpr string, limit int) ([]Note, error) {
 	for rows.Next() {
 		var n Note
 		var isMono, trailCount int
-		if err := rows.Scan(&n.ID, &n.Path, &isMono, &n.Body, &n.CreatedAt, &n.UpdatedAt, &n.ContentHash, &trailCount); err != nil {
+		if err := rows.Scan(&n.ID, &n.Path, &isMono, &n.Body, &n.CreatedAt, &n.UpdatedAt, &n.ContentHash, &trailCount, &n.BM25); err != nil {
 			return nil, fmt.Errorf("scan fts note: %w", err)
 		}
 		n.IsMonolith = isMono != 0

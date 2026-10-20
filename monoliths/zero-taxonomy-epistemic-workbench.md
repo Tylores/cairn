@@ -5,8 +5,8 @@ Traditional personal knowledge management systems (Obsidian, Notion, Roam) fail 
 ## Core Architectural Pattern
 
 1. **Two-Tier Storage Separation:**
-   - **The Quarry (`quarry/<ULID>.md`):** Flat directory of raw atomic stones (50–120 words). No titles, no frontmatter, no inline link syntax. Subject to exponential age weathering (`lambda = 0.20` unanchored, `lambda = 0.03` when anchored with an inline `(Author, Year)` citation or a trail in `trails.tsv`).
-   - **The Monoliths (`monoliths/<slug>.md`):** Human-named, permanent syntheses ("The Spellbook") carved only after a set of stones has solved a real engineering or research problem. Monoliths never decay (`lambda = 0.00`) and receive a `1.20x` retrieval boost.
+   - **The Quarry (`quarry/<ULID>.md`):** Flat directory of raw atomic stones (50–120 words). No titles, no frontmatter, no inline link syntax.
+   - **The Monoliths (`monoliths/<slug>.md`):** Human-named, permanent syntheses ("The Spellbook") carved only after a set of stones has solved a real engineering or research problem.
 2. **Workbench Over Library (The Session Stack):**
    - Productivity requires holding 4–7 fragments in working memory simultaneously. The 3-pane TUI (`Horizon` | `Slate & Chisel` | `Cairn`) lets users push discovered stones onto an ordered session stack (`Cairn`), organize them under virtual headers, and continuously emit `.cairn/trail.md` for immediate consumption by coding agents or design docs.
 3. **Disposable Derived Index (`quarry.db`):**
