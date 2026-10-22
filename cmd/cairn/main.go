@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strings"
 
 	"cairn/internal/engine"
@@ -39,7 +38,7 @@ func run(args []string) error {
 
 	switch args[0] {
 	case "drop":
-		return runDrop(st, args[1:])
+		return runDrop(st, eng, args[1:])
 	case "query":
 		return runQuery(st, eng, args[1:])
 	case "blaze":
@@ -61,7 +60,7 @@ func run(args []string) error {
 	}
 }
 
-func runDrop(st *store.Store, args []string) error {
+func runDrop(st *store.Store, eng *engine.Engine, args []string) error {
 	fs := flag.NewFlagSet("drop", flag.ContinueOnError)
 	useStdin := fs.Bool("stdin", false, "Read stone content from stdin")
 	tether := fs.String("tether", "", "Tether first created stone to an existing note ID")
@@ -69,40 +68,18 @@ func runDrop(st *store.Store, args []string) error {
 		return err
 	}
 
-	var raw string
-	if *useStdin {
-		data, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return fmt.Errorf("read stdin: %w", err)
+	if !*useStdin {
+		if _, err := st.SyncIndex(false); err != nil {
+			return err
 		}
-		raw = string(data)
-	} else {
-		tmp, err := os.CreateTemp("", "cairn-drop-*.md")
-		if err != nil {
-			return fmt.Errorf("create temp file: %w", err)
-		}
-		tmpPath := tmp.Name()
-		_ = tmp.Close()
-		defer func() { _ = os.Remove(tmpPath) }()
-
-		editor := strings.TrimSpace(os.Getenv("EDITOR"))
-		if editor == "" {
-			editor = "vi"
-		}
-		cmd := exec.Command(editor, tmpPath)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("editor failed: %w", err)
-		}
-
-		data, err := os.ReadFile(tmpPath)
-		if err != nil {
-			return fmt.Errorf("read temp file: %w", err)
-		}
-		raw = string(data)
+		return tui.RunWithOptions(st, eng, "", tui.ViewDrop, *tether)
 	}
+
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return fmt.Errorf("read stdin: %w", err)
+	}
+	raw := string(data)
 
 	if strings.TrimSpace(raw) == "" {
 		return nil
