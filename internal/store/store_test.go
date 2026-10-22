@@ -104,3 +104,81 @@ func TestCleaveSyncAndErode(t *testing.T) {
 		t.Fatalf("expected eroded stone %s removed from trails.tsv", ids[1])
 	}
 }
+
+func TestSessionStackedIDsAndBuildQueryText(t *testing.T) {
+	sess := &Session{
+		Name:       "main",
+		ChiselText: "distributed consensus raft quorum",
+		Items: []SessionItem{
+			{Position: 0, ItemType: "header", HeaderText: "Overview"},
+			{Position: 1, ItemType: "stone", NoteID: "stone-1", Body: "First stacked stone body."},
+			{Position: 2, ItemType: "stone", NoteID: "stone-2", Body: "Second stacked stone body."},
+		},
+	}
+
+	stacked := sess.StackedIDs()
+	if len(stacked) != 2 || stacked[0] != "stone-1" || stacked[1] != "stone-2" {
+		t.Fatalf("StackedIDs() = %v, want [stone-1 stone-2]", stacked)
+	}
+
+	// When liveChisel is provided, it uses liveChisel without diluting it with stacked stone bodies
+	liveQuery := sess.BuildQueryText("paxos lease")
+	if liveQuery != "paxos lease" {
+		t.Fatalf("BuildQueryText(live) = %q, want %q", liveQuery, "paxos lease")
+	}
+
+	// When liveChisel is cleared/empty, it falls back to Session.ChiselText + stacked stone bodies
+	fallbackQuery := sess.BuildQueryText("   ")
+	if !strings.Contains(fallbackQuery, "distributed consensus raft quorum") ||
+		!strings.Contains(fallbackQuery, "First stacked stone body.") ||
+		!strings.Contains(fallbackQuery, "Second stacked stone body.") {
+		t.Fatalf("BuildQueryText(empty) = %q, expected fallback to ChiselText + stacked stone bodies", fallbackQuery)
+	}
+}
+
+func TestCarveMonolith(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := Open(tmpDir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ids, err := st.CleaveAndWrite("Stone one body.\n---\nStone two body.\n---\nStone three external neighbor.", "")
+	if err != nil {
+		t.Fatalf("CleaveAndWrite: %v", err)
+	}
+	if _, err := st.SyncIndex(true); err != nil {
+		t.Fatalf("SyncIndex: %v", err)
+	}
+
+	monoID, err := st.CarveMonolith("Distributed Consensus Leases", "# Distributed Consensus Leases\n\nSynthesized monolith body.", []string{ids[0], ids[1]})
+	if err != nil {
+		t.Fatalf("CarveMonolith: %v", err)
+	}
+	if monoID != "monolith:distributed-consensus-leases" {
+		t.Fatalf("monoID = %q, want monolith:distributed-consensus-leases", monoID)
+	}
+
+	// Verify monolith file exists and is indexed
+	if _, ok, err := st.GetNote(monoID); err != nil || !ok {
+		t.Fatalf("expected %s in index, ok=%v err=%v", monoID, ok, err)
+	}
+
+	// Verify consumed raw stones moved to trash
+	for _, consumed := range []string{ids[0], ids[1]} {
+		if _, err := os.Stat(filepath.Join(tmpDir, "quarry", ".trash", consumed+".md")); err != nil {
+			t.Fatalf("expected consumed stone %s in trash: %v", consumed, err)
+		}
+	}
+
+	// Verify trail edge between ids[1] and ids[2] was rewired to monolith:distributed-consensus-leases <-> ids[2]
+	neighbors, err := st.GetTrailNeighbors([]string{monoID})
+	if err != nil {
+		t.Fatalf("GetTrailNeighbors: %v", err)
+	}
+	if len(neighbors) != 1 || neighbors[0] != ids[2] {
+		t.Fatalf("expected neighbor [%s] for %s, got %v", ids[2], monoID, neighbors)
+	}
+}
+
